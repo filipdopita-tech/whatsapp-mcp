@@ -17,9 +17,11 @@ const (
 )
 
 // registerGroupHandlers adds group endpoints to the REST API:
-//   GET  /api/groups             joined groups (JID + name), live from WhatsApp, not from the message DB
-//   POST /api/group-picture      {"jid": "...@g.us"} -> current picture URL (read-only)
-//   POST /api/set-group-photo    {"jid": "...@g.us", "image_path": "/abs/file.jpg"} -> new picture ID
+//
+//	GET  /api/groups             joined groups (JID + name), live from WhatsApp, not from the message DB
+//	POST /api/group-info         {"jid": "...@g.us"} -> name, topic, participants with phone (metadata or LID map) and stored names (read-only)
+//	POST /api/group-picture      {"jid": "...@g.us"} -> current picture URL (read-only)
+//	POST /api/set-group-photo    {"jid": "...@g.us", "image_path": "/abs/file.jpg"} -> new picture ID
 func registerGroupHandlers(client *whatsmeow.Client) {
 	http.HandleFunc("/api/groups", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -42,6 +44,21 @@ func registerGroupHandlers(client *whatsmeow.Client) {
 			results = append(results, groupResult{JID: g.JID.String(), Name: g.Name})
 		}
 		writeJSON(w, results)
+	})
+
+	http.HandleFunc("/api/group-info", func(w http.ResponseWriter, r *http.Request) {
+		jid, ok := decodeGroupJID(w, r, nil)
+		if !ok {
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), groupRequestTimeout)
+		defer cancel()
+		info, err := client.GetGroupInfo(ctx, jid)
+		if err != nil {
+			http.Error(w, "GetGroupInfo failed: "+err.Error(), http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, buildGroupInfoResult(ctx, client, info))
 	})
 
 	http.HandleFunc("/api/group-picture", func(w http.ResponseWriter, r *http.Request) {
@@ -95,6 +112,99 @@ func registerGroupHandlers(client *whatsmeow.Client) {
 		}
 		writeJSON(w, map[string]string{"jid": jid.String(), "picture_id": pictureID})
 	})
+}
+
+type groupParticipantResult struct {
+	JID          string `json:"jid"`
+	Phone        string `json:"phone"`
+	PhoneSource  string `json:"phone_source"`
+	LID          string `json:"lid"`
+	IsAdmin      bool   `json:"is_admin"`
+	IsSuperAdmin bool   `json:"is_super_admin"`
+	DisplayName  string `json:"display_name,omitempty"`
+	FullName     string `json:"full_name,omitempty"`
+	PushName     string `json:"push_name,omitempty"`
+	BusinessName string `json:"business_name,omitempty"`
+}
+
+type groupInfoResult struct {
+	JID             string                   `json:"jid"`
+	Name            string                   `json:"name"`
+	Topic           string                   `json:"topic,omitempty"`
+	Owner           string                   `json:"owner,omitempty"`
+	Created         time.Time                `json:"created"`
+	AddressingMode  string                   `json:"addressing_mode"`
+	ParticipantsCnt int                      `json:"participant_count"`
+	Participants    []groupParticipantResult `json:"participants"`
+}
+
+// buildGroupInfoResult is read-only: one GetGroupInfo call upstream, everything else from the local store.
+func buildGroupInfoResult(ctx context.Context, client *whatsmeow.Client, info *types.GroupInfo) groupInfoResult {
+	res := groupInfoResult{
+		JID:             info.JID.String(),
+		Name:            info.Name,
+		Topic:           info.Topic,
+		Owner:           info.OwnerJID.String(),
+		Created:         info.GroupCreated,
+		AddressingMode:  string(info.AddressingMode),
+		ParticipantsCnt: len(info.Participants),
+		Participants:    make([]groupParticipantResult, 0, len(info.Participants)),
+	}
+	for _, p := range info.Participants {
+		res.Participants = append(res.Participants, resolveParticipant(ctx, client, p))
+	}
+	return res
+}
+
+func resolveParticipant(ctx context.Context, client *whatsmeow.Client, p types.GroupParticipant) groupParticipantResult {
+	out := groupParticipantResult{
+		JID:          p.JID.ToNonAD().String(),
+		IsAdmin:      p.IsAdmin,
+		IsSuperAdmin: p.IsSuperAdmin,
+		DisplayName:  p.DisplayName,
+	}
+	lid := p.LID
+	if lid.IsEmpty() && p.JID.Server == types.HiddenUserServer {
+		lid = p.JID
+	}
+	if !lid.IsEmpty() {
+		out.LID = lid.ToNonAD().String()
+	}
+
+	var pn types.JID
+	switch {
+	case !p.PhoneNumber.IsEmpty() && p.PhoneNumber.Server == types.DefaultUserServer:
+		pn, out.PhoneSource = p.PhoneNumber.ToNonAD(), "group_metadata"
+	case p.JID.Server == types.DefaultUserServer:
+		pn, out.PhoneSource = p.JID.ToNonAD(), "participant_jid"
+	case !lid.IsEmpty():
+		if mapped, err := client.Store.LIDs.GetPNForLID(ctx, lid.ToNonAD()); err == nil && !mapped.IsEmpty() {
+			pn, out.PhoneSource = mapped.ToNonAD(), "lid_map"
+		}
+	}
+	if !pn.IsEmpty() {
+		out.Phone = pn.User
+	}
+
+	for _, candidate := range []types.JID{pn, lid} {
+		if candidate.IsEmpty() {
+			continue
+		}
+		c, err := client.Store.Contacts.GetContact(ctx, candidate.ToNonAD())
+		if err != nil || !c.Found {
+			continue
+		}
+		if out.FullName == "" {
+			out.FullName = c.FullName
+		}
+		if out.PushName == "" {
+			out.PushName = c.PushName
+		}
+		if out.BusinessName == "" {
+			out.BusinessName = c.BusinessName
+		}
+	}
+	return out
 }
 
 // decodeGroupJID reads {"jid": ..., "image_path": ...} from a POST body and validates the group JID.
