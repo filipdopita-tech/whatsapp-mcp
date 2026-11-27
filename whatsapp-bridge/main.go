@@ -210,12 +210,15 @@ type SendMessageRequest struct {
 	Recipient string `json:"recipient"`
 	Message   string `json:"message"`
 	MediaPath string `json:"media_path,omitempty"`
+	// Mentions: JID oznacenych lidi (ve skupine s addressing_mode lid jejich @lid z /api/group-info).
+	// Text musi obsahovat "@<user cast JID>", jinak WhatsApp oznaceni nezobrazi.
+	Mentions []string `json:"mentions,omitempty"`
 }
 
 // Function to send a WhatsApp message
 // Vraci navic JID prijemce a ID odeslane zpravy, aby ji voajici mohl ulozit do DB.
 // Bez toho odchozi zpravy poslane pres API v messages.db chybely a nesly overit.
-func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string) (bool, string, types.JID, string) {
+func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string, mentions []string) (bool, string, types.JID, string) {
 	if !client.IsConnected() {
 		return false, "Not connected to WhatsApp", types.JID{}, ""
 	}
@@ -242,6 +245,19 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 	}
 
 	msg := &waProto.Message{}
+	var mentionCtx *waProto.ContextInfo
+	if len(mentions) > 0 {
+		for _, m := range mentions {
+			jid, err := types.ParseJID(m)
+			if err != nil || jid.User == "" {
+				return false, fmt.Sprintf("Invalid mention JID: %q", m), types.JID{}, ""
+			}
+			if !strings.Contains(message, "@"+jid.User) {
+				return false, fmt.Sprintf("Message text must contain @%s for mention %s", jid.User, m), types.JID{}, ""
+			}
+		}
+		mentionCtx = &waProto.ContextInfo{MentionedJID: mentions}
+	}
 
 	// Check if we have media to send
 	if mediaPath != "" {
@@ -371,7 +387,14 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 				FileEncSHA256: resp.FileEncSHA256,
 				FileSHA256:    resp.FileSHA256,
 				FileLength:    &resp.FileLength,
+				ContextInfo:   mentionCtx,
 			}
+		}
+	} else if mentionCtx != nil {
+		// Oznaceni funguje jen v ExtendedTextMessage, Conversation ContextInfo nema.
+		msg.ExtendedTextMessage = &waProto.ExtendedTextMessage{
+			Text:        proto.String(message),
+			ContextInfo: mentionCtx,
 		}
 	} else {
 		msg.Conversation = proto.String(message)
@@ -810,7 +833,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		fmt.Println("Received request to send message", req.Message, req.MediaPath)
 
 		// Send the message
-		success, message, recipientJID, sentID := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath)
+		success, message, recipientJID, sentID := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath, req.Mentions)
 		fmt.Println("Message sent", success, message)
 
 		// Ulozit odchozi zpravu do DB. Bez toho existuje jen v logu a v telefonu:
