@@ -7,11 +7,14 @@ import (
 	"fmt"
 	"mime"
 	"net/http"
+	"time"
 	"unicode/utf8"
 
 	"go.mau.fi/whatsmeow"
 	waBinary "go.mau.fi/whatsmeow/binary"
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
+	"google.golang.org/protobuf/proto"
 )
 
 // registerGroupAdminHandlers adds community and group administration endpoints:
@@ -21,6 +24,7 @@ import (
 //	POST /api/group-invite-link   {"jid", "reset": false} -> invite link (reset=true revokes the old one)
 //	POST /api/group-participants  {"jid", "phones": ["420..."], "action": "add|promote|demote|remove"}
 //	POST /api/group-settings      {"jid", "member_add_mode"?: "admin_add|all_member_add", "join_approval"?: bool, "announce"?: bool, "locked"?: bool}
+//	POST /api/group-add-or-invite {"jid", "phone"} -> add, or native invite card when privacy refuses (403)
 //	POST /api/group-create-sub    {"jid": parent, "name", "hidden": bool} -> new empty sub-group (admin_add, join approval on)
 //
 // Writes return per-item results; a nil transport error is not success, read "error" per participant.
@@ -244,6 +248,64 @@ func registerGroupAdminHandlers(client *whatsmeow.Client) {
 			}
 		}
 		writeJSON(w, map[string]any{"jid": jid.String(), "applied": applied})
+	})
+
+	// Adds one person; when their privacy settings refuse direct adds (403), sends them WhatsApp's
+	// native group invite card with the server-issued add-request code, as the phone app does.
+	http.HandleFunc("/api/group-add-or-invite", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			JID   string `json:"jid"`
+			Phone string `json:"phone"`
+		}
+		jid, ok := decodeGroupRequest(w, r, &req, func() string { return req.JID })
+		if !ok {
+			return
+		}
+		if !isDigits(req.Phone) {
+			http.Error(w, "phone must be digits only with country code", http.StatusBadRequest)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), groupRequestTimeout)
+		defer cancel()
+		target := preferLID(ctx, client, types.NewJID(req.Phone, types.DefaultUserServer))
+		res, err := client.UpdateGroupParticipants(ctx, jid, []types.JID{target}, whatsmeow.ParticipantChangeAdd)
+		if err != nil || len(res) != 1 {
+			http.Error(w, "add failed: "+errText(err), http.StatusBadGateway)
+			return
+		}
+		item := res[0]
+		out := map[string]any{"jid": jid.String(), "phone": req.Phone, "recipient": target.String(), "add_error": item.Error}
+		if item.Error == 0 {
+			out["result"] = "added"
+			writeJSON(w, out)
+			return
+		}
+		if item.AddRequest == nil || item.AddRequest.Code == "" {
+			w.WriteHeader(http.StatusBadGateway)
+			out["result"] = "add refused without invite code"
+			writeJSON(w, out)
+			return
+		}
+		info, err := client.GetGroupInfo(ctx, jid)
+		if err != nil {
+			http.Error(w, "GetGroupInfo failed: "+err.Error(), http.StatusBadGateway)
+			return
+		}
+		msg := &waE2E.Message{GroupInviteMessage: &waE2E.GroupInviteMessage{
+			GroupJID:         proto.String(jid.String()),
+			InviteCode:       proto.String(item.AddRequest.Code),
+			InviteExpiration: proto.Int64(item.AddRequest.Expiration.Unix()),
+			GroupName:        proto.String(info.Name),
+		}}
+		sent, err := client.SendMessage(ctx, target, msg)
+		if err != nil {
+			http.Error(w, "invite send failed: "+err.Error(), http.StatusBadGateway)
+			return
+		}
+		out["result"] = "invite_sent"
+		out["message_id"] = sent.ID
+		out["invite_expiration"] = item.AddRequest.Expiration.Format(time.RFC3339)
+		writeJSON(w, out)
 	})
 
 	// Creates an empty sub-group inside a community (only the bridge account as member).
