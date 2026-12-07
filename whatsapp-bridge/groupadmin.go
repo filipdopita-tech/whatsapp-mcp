@@ -320,6 +320,14 @@ var allowedToggleTags = map[string]bool{
 	"not_allow_non_admin_sub_group_creation": true,
 }
 
+// adminView shows what the server reveals about each admin to this account.
+type adminView struct {
+	JID          string `json:"jid"`
+	PhoneNumber  string `json:"phone_number,omitempty"`
+	DisplayName  string `json:"display_name,omitempty"`
+	IsSuperAdmin bool   `json:"is_super_admin"`
+}
+
 type rawChild struct {
 	Tag     string            `json:"tag"`
 	Attrs   map[string]string `json:"attrs,omitempty"`
@@ -327,24 +335,25 @@ type rawChild struct {
 }
 
 type groupMetaResult struct {
-	JID                    string     `json:"jid"`
-	Name                   string     `json:"name"`
-	IsParent               bool       `json:"is_parent"`
-	IsDefaultSubGroup      bool       `json:"is_default_sub_group"`
-	LinkedParent           string     `json:"linked_parent,omitempty"`
-	IsAnnounce             bool       `json:"is_announce"`
-	IsLocked               bool       `json:"is_locked"`
-	IsIncognito            bool       `json:"is_incognito"`
-	IsJoinApprovalRequired bool       `json:"is_join_approval_required"`
-	DefaultApprovalMode    string     `json:"default_membership_approval_mode,omitempty"`
-	MemberAddMode          string     `json:"member_add_mode,omitempty"`
-	AddressingMode         string     `json:"addressing_mode"`
-	ServerSize             int        `json:"server_size"`
-	ParticipantsReturned   int        `json:"participants_returned"`
-	ParticipantsWithPN     int        `json:"participants_with_pn_in_metadata"`
-	ParticipantsWithMask   int        `json:"participants_with_masked_display_name"`
-	GroupAttrs             []string   `json:"group_attrs"`
-	OtherChildren          []rawChild `json:"other_children"`
+	JID                    string      `json:"jid"`
+	Name                   string      `json:"name"`
+	IsParent               bool        `json:"is_parent"`
+	IsDefaultSubGroup      bool        `json:"is_default_sub_group"`
+	LinkedParent           string      `json:"linked_parent,omitempty"`
+	IsAnnounce             bool        `json:"is_announce"`
+	IsLocked               bool        `json:"is_locked"`
+	IsIncognito            bool        `json:"is_incognito"`
+	IsJoinApprovalRequired bool        `json:"is_join_approval_required"`
+	DefaultApprovalMode    string      `json:"default_membership_approval_mode,omitempty"`
+	MemberAddMode          string      `json:"member_add_mode,omitempty"`
+	AddressingMode         string      `json:"addressing_mode"`
+	ServerSize             int         `json:"server_size"`
+	ParticipantsReturned   int         `json:"participants_returned"`
+	ParticipantsWithPN     int         `json:"participants_with_pn_in_metadata"`
+	ParticipantsWithMask   int         `json:"participants_with_masked_display_name"`
+	Admins                 []adminView `json:"admins"`
+	GroupAttrs             []string    `json:"group_attrs"`
+	OtherChildren          []rawChild  `json:"other_children"`
 }
 
 // fetchGroupMeta sends the same query GetGroupInfo sends, but keeps the raw node so settings
@@ -391,6 +400,12 @@ func fetchGroupMeta(ctx context.Context, client *whatsmeow.Client, jid types.JID
 		}
 		if p.DisplayName != "" {
 			meta.ParticipantsWithMask++
+		}
+		if p.IsAdmin || p.IsSuperAdmin {
+			meta.Admins = append(meta.Admins, adminView{
+				JID: p.JID.String(), PhoneNumber: p.PhoneNumber.String(),
+				DisplayName: p.DisplayName, IsSuperAdmin: p.IsSuperAdmin,
+			})
 		}
 	}
 	for key, val := range node.Attrs {
