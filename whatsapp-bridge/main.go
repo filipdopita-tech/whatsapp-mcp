@@ -1035,6 +1035,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 
 	registerGroupHandlers(client)
 	registerUserHandlers(client)
+	registerGroupAdminHandlers(client)
 
 	// Start the server
 	serverAddr := fmt.Sprintf("127.0.0.1:%d", port)
