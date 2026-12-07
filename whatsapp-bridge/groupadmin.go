@@ -326,6 +326,59 @@ func registerGroupAdminHandlers(client *whatsmeow.Client) {
 		writeJSON(w, out)
 	})
 
+	// Read-only: which joined groups contain two or more of the given phones (one IQ for all groups).
+	http.HandleFunc("/api/groups-overlap", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Phones []string `json:"phones"`
+		}
+		if _, ok := decodeGroupRequest(w, r, &req, func() string { return types.GroupServerJID.String() }); !ok {
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), groupRequestTimeout)
+		defer cancel()
+		wanted := map[string]string{} // LID user or phone -> phone
+		for _, phone := range req.Phones {
+			if !isDigits(phone) {
+				http.Error(w, "phones must be digits only with country code: "+phone, http.StatusBadRequest)
+				return
+			}
+			wanted[phone] = phone
+			if lid := preferLID(ctx, client, types.NewJID(phone, types.DefaultUserServer)); lid.Server == types.HiddenUserServer {
+				wanted[lid.User] = phone
+			}
+		}
+		groups, err := client.GetJoinedGroups(ctx)
+		if err != nil {
+			http.Error(w, "GetJoinedGroups failed: "+err.Error(), http.StatusBadGateway)
+			return
+		}
+		type overlap struct {
+			JID    string   `json:"jid"`
+			Name   string   `json:"name"`
+			Size   int      `json:"size"`
+			Phones []string `json:"phones"`
+		}
+		out := []overlap{}
+		for _, g := range groups {
+			hit := map[string]bool{}
+			for _, p := range g.Participants {
+				for _, key := range []string{p.JID.User, p.PhoneNumber.User, p.LID.User} {
+					if phone, ok := wanted[key]; ok && key != "" {
+						hit[phone] = true
+					}
+				}
+			}
+			if len(hit) >= 2 {
+				o := overlap{JID: g.JID.String(), Name: g.Name, Size: len(g.Participants)}
+				for phone := range hit {
+					o.Phones = append(o.Phones, phone)
+				}
+				out = append(out, o)
+			}
+		}
+		writeJSON(w, map[string]any{"groups_checked": len(groups), "overlaps": out})
+	})
+
 	// Creates an empty sub-group inside a community (only the bridge account as member).
 	// hidden=true sends <hidden_group/>: the group is listed only to its members and community
 	// admins. Visibility is fixed at creation and cannot be changed later.
