@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"mime"
 	"net/http"
+	"unicode/utf8"
 
 	"go.mau.fi/whatsmeow"
 	waBinary "go.mau.fi/whatsmeow/binary"
@@ -20,6 +21,7 @@ import (
 //	POST /api/group-invite-link   {"jid", "reset": false} -> invite link (reset=true revokes the old one)
 //	POST /api/group-participants  {"jid", "phones": ["420..."], "action": "add|promote|demote|remove"}
 //	POST /api/group-settings      {"jid", "member_add_mode"?: "admin_add|all_member_add", "join_approval"?: bool, "announce"?: bool, "locked"?: bool}
+//	POST /api/group-create-sub    {"jid": parent, "name", "hidden": bool} -> new empty sub-group (admin_add, join approval on)
 //
 // Writes return per-item results; a nil transport error is not success, read "error" per participant.
 func registerGroupAdminHandlers(client *whatsmeow.Client) {
@@ -243,7 +245,72 @@ func registerGroupAdminHandlers(client *whatsmeow.Client) {
 		}
 		writeJSON(w, map[string]any{"jid": jid.String(), "applied": applied})
 	})
+
+	// Creates an empty sub-group inside a community (only the bridge account as member).
+	// hidden=true sends <hidden_group/>: the group is listed only to its members and community
+	// admins. Visibility is fixed at creation and cannot be changed later.
+	http.HandleFunc("/api/group-create-sub", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Parent string `json:"jid"`
+			Name   string `json:"name"`
+			Hidden bool   `json:"hidden"`
+		}
+		parent, ok := decodeGroupRequest(w, r, &req, func() string { return req.Parent })
+		if !ok {
+			return
+		}
+		if n := utf8.RuneCountInString(req.Name); n < 1 || n > maxGroupNameRunes {
+			http.Error(w, fmt.Sprintf("name must have 1-%d characters", maxGroupNameRunes), http.StatusBadRequest)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), groupRequestTimeout)
+		defer cancel()
+		children := []waBinary.Node{
+			{Tag: "member_add_mode", Content: string(types.GroupMemberAddModeAdmin)},
+			{Tag: "ephemeral", Attrs: waBinary.Attrs{"expiration": 0}},
+			{Tag: "membership_approval_mode", Content: []waBinary.Node{{
+				Tag: "group_join", Attrs: waBinary.Attrs{"state": "on"},
+			}}},
+			{Tag: "linked_parent", Attrs: waBinary.Attrs{"jid": parent}},
+		}
+		if req.Hidden {
+			children = append(children, waBinary.Node{Tag: "hidden_group"})
+		}
+		resp, err := client.DangerousInternals().SendIQ(ctx, whatsmeow.DangerousInfoQuery{
+			Namespace: "w:g2",
+			Type:      "set",
+			To:        types.GroupServerJID,
+			Content: []waBinary.Node{{
+				Tag:     "create",
+				Attrs:   waBinary.Attrs{"subject": req.Name},
+				Content: children,
+			}},
+		})
+		if err != nil {
+			http.Error(w, "create sub-group failed: "+err.Error(), http.StatusBadGateway)
+			return
+		}
+		groupNode, ok := resp.GetOptionalChildByTag("group")
+		if !ok {
+			http.Error(w, "response has no group node", http.StatusBadGateway)
+			return
+		}
+		id := groupNode.AttrGetter().OptionalString("id")
+		if id == "" {
+			http.Error(w, "response group node has no id", http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, map[string]any{
+			"jid":    types.NewJID(id, types.GroupServer).String(),
+			"parent": parent.String(),
+			"name":   req.Name,
+			"hidden": req.Hidden,
+		})
+	})
 }
+
+// maxGroupNameRunes is WhatsApp's group subject limit; longer names fail with 406.
+const maxGroupNameRunes = 25
 
 // maxParticipantChanges caps one participants call so a single request cannot mass-remove a group.
 const maxParticipantChanges = 50
