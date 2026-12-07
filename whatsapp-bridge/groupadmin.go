@@ -280,6 +280,11 @@ func registerGroupAdminHandlers(client *whatsmeow.Client) {
 			writeJSON(w, out)
 			return
 		}
+		if item.Error == http.StatusConflict {
+			out["result"] = "already_member"
+			writeJSON(w, out)
+			return
+		}
 		if item.AddRequest == nil || item.AddRequest.Code == "" {
 			w.WriteHeader(http.StatusBadGateway)
 			out["result"] = "add refused without invite code"
@@ -297,14 +302,27 @@ func registerGroupAdminHandlers(client *whatsmeow.Client) {
 			InviteExpiration: proto.Int64(item.AddRequest.Expiration.Unix()),
 			GroupName:        proto.String(info.Name),
 		}}
-		sent, err := client.SendMessage(ctx, target, msg)
+		if info.IsParent {
+			msg.GroupInviteMessage.GroupType = waE2E.GroupInviteMessage_PARENT.Enum()
+		}
+		// The send must not die with the HTTP request: a cancelled wait for the server ack would
+		// report failure for an invite that already left, and a retry would send a second one.
+		sendCtx, sendCancel := context.WithTimeout(context.WithoutCancel(r.Context()), inviteSendTimeout)
+		defer sendCancel()
+		sent, err := client.SendMessage(sendCtx, target, msg)
+		out["message_id"] = sent.ID
+		out["invite_expiration"] = item.AddRequest.Expiration.Format(time.RFC3339)
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			w.WriteHeader(http.StatusAccepted)
+			out["result"] = "invite_maybe_sent: check the chat before any retry"
+			writeJSON(w, out)
+			return
+		}
 		if err != nil {
 			http.Error(w, "invite send failed: "+err.Error(), http.StatusBadGateway)
 			return
 		}
 		out["result"] = "invite_sent"
-		out["message_id"] = sent.ID
-		out["invite_expiration"] = item.AddRequest.Expiration.Format(time.RFC3339)
 		writeJSON(w, out)
 	})
 
@@ -371,6 +389,9 @@ func registerGroupAdminHandlers(client *whatsmeow.Client) {
 	})
 }
 
+// inviteSendTimeout bounds the wait for the server ack of an invite card, independent of the HTTP request.
+const inviteSendTimeout = 45 * time.Second
+
 // maxGroupNameRunes is WhatsApp's group subject limit; longer names fail with 406.
 const maxGroupNameRunes = 25
 
@@ -414,6 +435,7 @@ type groupMetaResult struct {
 	ParticipantsWithPN     int         `json:"participants_with_pn_in_metadata"`
 	ParticipantsWithMask   int         `json:"participants_with_masked_display_name"`
 	Admins                 []adminView `json:"admins"`
+	ParticipantPNs         []string    `json:"participant_pns"`
 	GroupAttrs             []string    `json:"group_attrs"`
 	OtherChildren          []rawChild  `json:"other_children"`
 }
@@ -463,6 +485,7 @@ func fetchGroupMeta(ctx context.Context, client *whatsmeow.Client, jid types.JID
 		if p.DisplayName != "" {
 			meta.ParticipantsWithMask++
 		}
+		meta.ParticipantPNs = append(meta.ParticipantPNs, cmpOr(p.PhoneNumber.User, p.JID.String()))
 		if p.IsAdmin || p.IsSuperAdmin {
 			meta.Admins = append(meta.Admins, adminView{
 				JID: p.JID.String(), PhoneNumber: p.PhoneNumber.String(),
@@ -559,4 +582,11 @@ func errText(err error) string {
 		return "error: " + err.Error()
 	}
 	return "ok"
+}
+
+func cmpOr(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
 }
